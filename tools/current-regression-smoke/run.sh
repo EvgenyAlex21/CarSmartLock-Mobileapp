@@ -23,14 +23,17 @@ tenet_visual = read("app/src/main/java/com/carsmartlock/ui/TenetT7Visualization.
 starline_api = read("app/src/main/java/com/carsmartlock/data/source/starline/StarLineHttpApiClient.kt")
 starline_safety = read("app/src/main/java/com/carsmartlock/data/source/starline/StarLineCommandSafety.kt")
 background = read("app/src/main/java/com/carsmartlock/data/local/VehicleFeatureBackgroundMonitor.kt")
+garage = read("app/src/main/java/com/carsmartlock/data/local/VehicleGarageStore.kt")
+mode_store = read("app/src/main/java/com/carsmartlock/data/local/VehicleIntegrationModeStore.kt")
+local_features = read("app/src/main/java/com/carsmartlock/data/local/LocalVehicleFeaturesStore.kt")
 lock = read("app/src/main/java/com/carsmartlock/security/AppLockManager.kt")
 vault = read("app/src/main/java/com/carsmartlock/security/AndroidSecretVault.kt")
 manifest = read("app/src/main/AndroidManifest.xml")
 gradle = read("app/build.gradle.kts")
 
 checks = {
-    "release identity remains version 1.0.0 / code 1 / package com.carsmartlock":
-        'versionName = "1.0.0"' in gradle and "versionCode = 1" in gradle and
+    "release identity remains version 1.2.0 / code 3 / package com.carsmartlock":
+        'versionName = "1.2.0"' in gradle and "versionCode = 3" in gradle and
         'applicationId = "com.carsmartlock"' in gradle,
     "three integration modes remain explicit and source-aware":
         all(x in models for x in ("TENET,", "STARLINE,", "TENET_AND_STARLINE", "fun includes(source: VehicleSource)")),
@@ -92,8 +95,31 @@ checks = {
         all(x in starline_api for x in (
             "saveRemoteStartSettings", "saveSensorSettings", "saveSmartComfortOptions"
         )),
-    "background telematics worker is explicitly scoped to StarLine":
-        "if (!integrationMode.includes(VehicleSource.STARLINE)) return Result.success()" in background,
+    "multi-vehicle garage merges providers only by confirmed VIN and persists source identifiers":
+        all(x in garage for x in ("upsertStarLineDevices", "upsertTenetCars", "starLineVin", "tenetVin", "normalizeVin", "persist(current)")) and
+        "equals(tenetVin, ignoreCase = true)" in garage,
+    "combined mode requires a matching StarLine and TENET VIN":
+        "starLineVin.equals(tenetVin, ignoreCase = true)" in garage and
+        "vin.equals(tenetVin, ignoreCase = true)" in garage and
+        "VehicleIntegrationMode.TENET_AND_STARLINE" in garage,
+    "integration mode is stored per vehicle instead of shared globally":
+        "vehicleModeKey(vehicleId)" in mode_store and "provider_mode_vehicle_" in mode_store,
+    "reminders, geofences and vehicle appearance are isolated by vehicle":
+        all(x in local_features for x in ("remindersKey", "geofencesKey", "paintColorKey", "vehicleScopeId", "migrateLegacyVehicleDataOnce")),
+    "background worker schedules and iterates every garage vehicle for both providers":
+        "vehicles.ifEmpty { legacyFallbackVehicles(context) }" in background and
+        "for (vehicle in vehicles)" in background and
+        "mode.includes(VehicleSource.STARLINE)" in background and
+        "mode.includes(VehicleSource.TENET)" in background and
+        "monitorStarLineEvents" in background and "monitorTenetVehicle" in background,
+    "background checks use best-effort 15-minute WorkManager polling":
+        "TELEMETRY_INTERVAL_MINUTES = 15L" in background and "PeriodicWorkRequestBuilder" in background,
+    "TENET background support is explicitly gated by session restore and active VIN":
+        "port.restoreSession()" in background and "port.activateVehicle(vin)" in background and
+        "port.activeVin?.equals(vin, ignoreCase = true) == true" in background,
+    "top bar exposes a switcher for all registered vehicles":
+        "DropdownMenu(expanded = vehicleMenuExpanded" in main and "vehicles.forEach { vehicle ->" in main and
+        "onVehicleSelected = ::selectGarageVehicle" in main,
     "PIN/app lock and encrypted vault mechanisms remain present":
         "BACKGROUND_GRACE_MILLIS" in lock and "lockoutUntilMillis" in lock and
         "AES/GCM" in vault and "AndroidKeyStore" in vault,

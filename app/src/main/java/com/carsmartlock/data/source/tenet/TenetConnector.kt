@@ -97,6 +97,16 @@ class TenetConnector(
         pendingCommandStore.hasPendingCommand()
     }.getOrElse { true }
 
+    suspend fun activateVehicle(vin: String): Boolean {
+        if (!userDataConsentGranted || !accountAndVehicleVerified) return false
+        val normalized = vin.trim().uppercase().takeIf { it.isNotBlank() } ?: return false
+        val port = sdk ?: return false
+        if (!port.isInitialized) return false
+        if (port.activeVin?.equals(normalized, ignoreCase = true) == true) return true
+        val activated = runCatching { port.activateVehicle(normalized) }.getOrDefault(false)
+        return activated && port.isInitialized && port.activeVin?.equals(normalized, ignoreCase = true) == true
+    }
+
     suspend fun initialize(session: TenetIovSessionMaterial): String {
         if (!userDataConsentGranted) {
             throw ConnectorNotReadyException("Сначала дай отдельное согласие на обработку телематических данных TENET IOV.")

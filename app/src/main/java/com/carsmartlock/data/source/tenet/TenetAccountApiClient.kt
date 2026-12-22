@@ -79,6 +79,12 @@ class TenetAccountApiClient(
 
     fun savedVin(): String? = vault.get(KEY_LAST_VIN)?.takeIf { VIN_PATTERN.matches(it) }
 
+    fun saveSelectedVin(vin: String) {
+        val normalized = vin.trim().uppercase()
+        require(VIN_PATTERN.matches(normalized)) { "VIN должен содержать 17 допустимых символов." }
+        vault.put(KEY_LAST_VIN, normalized)
+    }
+
     suspend fun loadCars(): List<TenetGarageCar> = withContext(Dispatchers.IO) {
         val token = vault.get(KEY_ACCESS_TOKEN)
             ?: throw TenetAccountApiException("Сначала войди в аккаунт TENET.")

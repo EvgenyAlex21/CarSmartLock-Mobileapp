@@ -84,11 +84,19 @@ enum class LocalNotificationCategory(val key: String, val title: String) {
                                                                                  
                                                                               
    
-class LocalVehicleFeaturesStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+class LocalVehicleFeaturesStore(context: Context, private val vehicleScopeId: String? = null) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+    private val remindersKey = scopedKey(KEY_REMINDERS)
+    private val geofencesKey = scopedKey(KEY_GEOFENCES)
+    private val paintColorKey = scopedKey(KEY_TENET_PAINT_COLOR)
+
+    init {
+        migrateLegacyVehicleDataOnce()
+    }
 
     @Synchronized
-    fun reminders(): List<VehicleReminder> = readArray(KEY_REMINDERS).mapNotNull { item ->
+    fun reminders(): List<VehicleReminder> = readArray(remindersKey).mapNotNull { item ->
         runCatching {
             VehicleReminder(
                 id = item.getString("id"),
@@ -142,7 +150,7 @@ class LocalVehicleFeaturesStore(context: Context) {
     }
 
     private fun persistReminders(items: List<VehicleReminder>) {
-        writeArray(KEY_REMINDERS, JSONArray().apply {
+        writeArray(remindersKey, JSONArray().apply {
             items.forEach { item ->
                 put(JSONObject()
                     .put("id", item.id)
@@ -178,8 +186,16 @@ class LocalVehicleFeaturesStore(context: Context) {
     }
 
     @Synchronized
+    fun migrateVehicleProfile(sourceDeviceId: String?, targetVehicleId: String?) {
+        if (sourceDeviceId.isNullOrBlank() || targetVehicleId.isNullOrBlank() || sourceDeviceId == targetVehicleId) return
+        if (vehicleProfile(targetVehicleId) != null) return
+        val legacy = vehicleProfile(sourceDeviceId) ?: return
+        saveVehicleProfile(targetVehicleId, legacy)
+    }
+
+    @Synchronized
     fun saveVehicleProfile(deviceId: String?, profile: LocalVehicleProfile): LocalVehicleProfile {
-        require(!deviceId.isNullOrBlank()) { "Сначала выбери устройство StarLine." }
+        require(!deviceId.isNullOrBlank()) { "Сначала выбери автомобиль." }
         val normalized = profile.copy(
             vehicleName = profile.vehicleName.trim(),
             registrationPlate = profile.registrationPlate.trim().uppercase(),
@@ -204,11 +220,35 @@ class LocalVehicleFeaturesStore(context: Context) {
     }
 
     @Synchronized
-    fun tenetPaintColor(): String = prefs.getString("tenet_paint_color", "black").orEmpty().ifBlank { "black" }
+    fun tenetPaintColor(): String = prefs.getString(paintColorKey, "black").orEmpty().ifBlank { "black" }
 
     @Synchronized
     fun saveTenetPaintColor(colorId: String) {
-        prefs.edit().putString("tenet_paint_color", colorId.trim().lowercase().ifBlank { "black" }).apply()
+        prefs.edit().putString(paintColorKey, colorId.trim().lowercase().ifBlank { "black" }).apply()
+    }
+
+    private fun scopedKey(base: String): String {
+        val scope = vehicleScopeId?.trim()?.takeIf { it.isNotBlank() } ?: return base
+        val digest = MessageDigest.getInstance("SHA-256").digest(scope.toByteArray(Charsets.UTF_8))
+        val suffix = digest.take(10).joinToString("") { "%02x".format(it) }
+        return "${base}_vehicle_$suffix"
+    }
+
+    @Synchronized
+    private fun migrateLegacyVehicleDataOnce() {
+        if (vehicleScopeId.isNullOrBlank() || prefs.getBoolean(KEY_LEGACY_MIGRATION_DONE, false)) return
+        if (VehicleGarageStore(appContext).selectedVehicleId() != vehicleScopeId) return
+        val editor = prefs.edit()
+        if (!prefs.contains(remindersKey) && prefs.contains(KEY_REMINDERS)) {
+            editor.putString(remindersKey, prefs.getString(KEY_REMINDERS, "[]"))
+        }
+        if (!prefs.contains(geofencesKey) && prefs.contains(KEY_GEOFENCES)) {
+            editor.putString(geofencesKey, prefs.getString(KEY_GEOFENCES, "[]"))
+        }
+        if (!prefs.contains(paintColorKey) && prefs.contains(KEY_TENET_PAINT_COLOR)) {
+            editor.putString(paintColorKey, prefs.getString(KEY_TENET_PAINT_COLOR, "black"))
+        }
+        editor.putBoolean(KEY_LEGACY_MIGRATION_DONE, true).apply()
     }
 
     private fun profileKey(deviceId: String): String {
@@ -217,7 +257,7 @@ class LocalVehicleFeaturesStore(context: Context) {
         return "vehicle_profile_$suffix"
     }
     @Synchronized
-    fun geofences(): List<VehicleGeofence> = readArray(KEY_GEOFENCES).mapNotNull { item ->
+    fun geofences(): List<VehicleGeofence> = readArray(geofencesKey).mapNotNull { item ->
         runCatching {
             VehicleGeofence(
                 id = item.getString("id"),
@@ -312,7 +352,7 @@ class LocalVehicleFeaturesStore(context: Context) {
     }
 
     private fun persistGeofences(all: List<VehicleGeofence>) {
-        writeArray(KEY_GEOFENCES, JSONArray().apply {
+        writeArray(geofencesKey, JSONArray().apply {
             all.forEach { zone ->
                 put(JSONObject()
                     .put("id", zone.id).put("name", zone.name)
@@ -348,6 +388,8 @@ class LocalVehicleFeaturesStore(context: Context) {
         const val PREFERENCES = "carsmartlock_local_vehicle_features_v1"
         const val KEY_REMINDERS = "reminders"
         const val KEY_GEOFENCES = "geofences"
+        const val KEY_TENET_PAINT_COLOR = "tenet_paint_color"
+        const val KEY_LEGACY_MIGRATION_DONE = "legacy_vehicle_scope_migrated_v1"
     }
 }
 

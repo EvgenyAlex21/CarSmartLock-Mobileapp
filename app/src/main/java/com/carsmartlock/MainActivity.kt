@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -91,6 +92,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -134,6 +137,8 @@ import com.carsmartlock.data.model.VehicleSnapshot
 import com.carsmartlock.data.model.VehicleCommand
 import com.carsmartlock.data.model.preferNewestTelemetryValue
 import com.carsmartlock.data.local.VehicleIntegrationModeStore
+import com.carsmartlock.data.local.VehicleGarageStore
+import com.carsmartlock.data.local.VehicleGarageItem
 import com.carsmartlock.data.source.tenet.TenetAccountApiClient
 import com.carsmartlock.data.source.tenet.TenetOAuthClient
 import com.carsmartlock.data.source.tenet.TenetIovSdkDiscovery
@@ -888,6 +893,7 @@ private fun CarSmartLockMainApp(
     var tenetSavedVin by rememberSaveable { mutableStateOf("") }
     var tenetAccountStatusMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var tenetGarageVehicle by remember { mutableStateOf<TenetGarageCar?>(null) }
+    var tenetGarageVehicles by remember { mutableStateOf<List<TenetGarageCar>>(emptyList()) }
     var tenetGarageVehicleCount by rememberSaveable { mutableStateOf<Int?>(null) }
     var tenetGarageVerified by rememberSaveable { mutableStateOf(false) }
     var starLineDevice by remember { mutableStateOf<StarLineDevice?>(null) }
@@ -1000,9 +1006,29 @@ private fun CarSmartLockMainApp(
     }
     val secretVault = remember(appContext) { AndroidSecretVault(appContext) }
     val integrationModeStore = remember(appContext) { VehicleIntegrationModeStore(appContext) }
-    var integrationMode by remember(integrationModeStore) { mutableStateOf(integrationModeStore.read()) }
+    val vehicleGarageStore = remember(appContext) { VehicleGarageStore(appContext) }
+    var garageVehicles by remember(vehicleGarageStore) { mutableStateOf(vehicleGarageStore.readAll()) }
+    var activeVehicleId by remember(vehicleGarageStore) { mutableStateOf(vehicleGarageStore.selectedVehicleId()) }
+    val activeVehicle = garageVehicles.firstOrNull { it.id == activeVehicleId }
+    var integrationMode by remember(integrationModeStore, activeVehicleId, activeVehicle?.defaultIntegrationMode) {
+        mutableStateOf(
+            integrationModeStore.read(activeVehicleId, activeVehicle?.defaultIntegrationMode ?: integrationModeStore.read())
+                .takeIf { activeVehicle == null || activeVehicle.supports(it) }
+                ?: activeVehicle?.defaultIntegrationMode
+                ?: integrationModeStore.read()
+        )
+    }
     fun changeIntegrationMode(mode: VehicleIntegrationMode) {
-        integrationModeStore.save(mode)
+        val selectedVehicle = garageVehicles.firstOrNull { it.id == activeVehicleId }
+        if (selectedVehicle != null && !selectedVehicle.supports(mode)) {
+            starLineError = when (mode) {
+                VehicleIntegrationMode.STARLINE -> "У выбранного автомобиля не привязано устройство StarLine. Выбери другой автомобиль или подключи StarLine."
+                VehicleIntegrationMode.TENET -> "У выбранного автомобиля нет подтверждённого VIN в гараже TENET."
+                VehicleIntegrationMode.TENET_AND_STARLINE -> "Совместный режим доступен только при привязке StarLine и TENET к одному VIN."
+            }
+            return
+        }
+        integrationModeStore.save(activeVehicleId, mode)
         integrationMode = mode
         if (mode == VehicleIntegrationMode.TENET && profileToolRoute in setOf(
                 ProfileToolRoute.VEHICLE_PROFILE,
@@ -1047,7 +1073,7 @@ private fun CarSmartLockMainApp(
     val tenetPendingCommandStore = remember(secretVault) { EncryptedTenetPendingCommandStore(secretVault) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val historyStore = remember(appContext) { VehicleHistoryStore(appContext) }
-    val localFeaturesStore = remember(appContext) { LocalVehicleFeaturesStore(appContext) }
+    val localFeaturesStore = remember(appContext, activeVehicleId) { LocalVehicleFeaturesStore(appContext, activeVehicleId) }
     var localReminders by remember(localFeaturesStore) { mutableStateOf(localFeaturesStore.reminders()) }
     var localGeofences by remember(localFeaturesStore) { mutableStateOf(localFeaturesStore.geofences()) }
     var localVehicleProfile by remember(localFeaturesStore) { mutableStateOf<LocalVehicleProfile?>(null) }
@@ -1081,7 +1107,7 @@ private fun CarSmartLockMainApp(
     val remoteVehicleOperationGuard = remember { AtomicBoolean(false) }
     val tenetExpectedVin = (tenetGarageVehicle?.vin ?: tenetSavedVin).trim().uppercase().takeIf { it.isNotBlank() }
     val starLineExpectedVin = starLineDevice?.vin?.trim()?.uppercase()?.takeIf { it.isNotBlank() }
-    val tenetClimatePreferencesScope = starLineDevice?.id ?: tenetExpectedVin ?: starLineExpectedVin ?: "combined_vehicle"
+    val tenetClimatePreferencesScope = activeVehicleId ?: tenetExpectedVin ?: starLineExpectedVin ?: starLineDevice?.id ?: "combined_vehicle"
     val tenetVinMatchesStarLine = integrationMode != VehicleIntegrationMode.TENET_AND_STARLINE ||
         (starLineExpectedVin != null && tenetExpectedVin != null && tenetExpectedVin == starLineExpectedVin)
     val tenetConnector = remember(
@@ -1112,6 +1138,94 @@ private fun CarSmartLockMainApp(
         .takeIf { starLineComfortDeviceId == starLineDevice?.id }
         .orEmpty()
         .filter { it.isClimateActuatorSetting() && it.enabled }
+    fun syncActiveGarageSelection() {
+        val persistedSelection = vehicleGarageStore.selectedVehicleId()
+        if (activeVehicleId == null || garageVehicles.none { it.id == activeVehicleId }) {
+            activeVehicleId = persistedSelection
+        }
+    }
+    fun migrateGarageProfiles() {
+        garageVehicles.forEach { vehicle ->
+            vehicle.starLineDeviceId?.let { deviceId ->
+                runCatching { localFeaturesStore.migrateVehicleProfile(deviceId, vehicle.id) }
+            }
+        }
+    }
+    fun updateStarLineGarage(devices: List<StarLineDevice>) {
+        garageVehicles = vehicleGarageStore.upsertStarLineDevices(devices)
+        syncActiveGarageSelection()
+        migrateGarageProfiles()
+    }
+    fun updateTenetGarage(cars: List<TenetGarageCar>) {
+        tenetGarageVehicles = cars
+        garageVehicles = vehicleGarageStore.upsertTenetCars(cars)
+        syncActiveGarageSelection()
+        migrateGarageProfiles()
+    }
+    fun selectGarageVehicle(vehicle: VehicleGarageItem) {
+        if (securityCommandBusy || quickTelemetryCommandBusy || tenetIovCommandBusy || remoteVehicleOperationGuard.get()) {
+            starLineError = "Дождись завершения текущей команды, прежде чем переключать автомобиль."
+            return
+        }
+        runCatching { vehicleGarageStore.selectVehicle(vehicle.id) }
+            .onFailure { starLineError = it.message ?: "Не удалось выбрать автомобиль."; return }
+        activeVehicleId = vehicle.id
+        val savedMode = integrationModeStore.read(vehicle.id, vehicle.defaultIntegrationMode)
+        integrationMode = if (vehicle.supports(savedMode)) savedMode else vehicle.defaultIntegrationMode
+        starLineState = null
+        starLineControls = emptyList()
+        starLineControlsDeviceId = null
+        starLineControlsLoading = false
+        starLineControlsError = null
+        starLineDeviceSettings = null
+        starLineSettingsDeviceId = null
+        starLineSettingsLoading = false
+        starLineSettingsSaving = false
+        starLineSettingsError = null
+        starLineComfortOptions = emptyList()
+        starLineComfortDetails = emptyList()
+        starLineComfortDeviceId = null
+        starLineComfortLoading = false
+        starLineComfortError = null
+        starLinePushConfig = null
+        starLinePushDeviceId = null
+        starLinePushLoading = false
+        starLinePushSaving = false
+        starLinePushError = null
+        starLineObdReport = null
+        starLineObdDeviceId = null
+        starLineObdLoading = false
+        starLineObdError = null
+        starLineTrack = null
+        starLineTrackDeviceId = null
+        starLineTrackLoading = false
+        starLineTrackError = null
+        starLineError = null
+        starLineRefreshMessage = null
+        starLineRefreshing = false
+        starLineLastRefreshAtEpochSeconds = null
+        historyCloudLoading = false
+        historyCloudError = null
+        tenetIovSnapshot = null
+        tenetIovLastHistoryState = null
+        tenetIovCommandFeedback = null
+        tenetIovError = null
+        localVehicleProfile = null
+        tenetGarageVehicle = tenetGarageVehicles.firstOrNull { it.vin.equals(vehicle.tenetVin, ignoreCase = true) }
+        tenetGarageVerified = tenetGarageVehicle != null
+        tenetSavedVin = vehicle.tenetVin.orEmpty()
+        if (vehicle.tenetVin != null) runCatching { tenetAccountApi.saveSelectedVin(vehicle.tenetVin) }
+        val selectedStarLine = vehicle.starLineDeviceId?.let { id -> runCatching { starLineApi.saveSelectedDeviceId(id) }.isSuccess }
+        if (vehicle.starLineDeviceId.isNullOrBlank() || selectedStarLine != true) {
+            starLineDevice = null
+            starLineState = null
+        } else {
+            starLineDevice = null // The selected device is reloaded from the provider before commands are enabled.
+        }
+        engineStartUiConfirmed = false
+        engineRuntimeEndsAtEpochSeconds = null
+        pendingSecurityCommand = null
+    }
     val tenetClimateControlProbe = TenetIovAction.ControlClimate(
         com.carsmartlock.data.source.tenet.ClimateSettings(
             enabled = true,
@@ -1156,7 +1270,7 @@ private fun CarSmartLockMainApp(
     AutoClearTransientMessage(tenetIovCommandFeedback) { tenetIovCommandFeedback = null }
 
     fun notifyFromStateHistoryEvents(events: List<VehicleHistoryEvent>) {
-        if (events.isEmpty()) return
+        if (events.isEmpty() || vehicleGarageStore.selectedVehicleId() != activeVehicleId) return
         events.forEach { event ->
             val text = "${event.title} ${event.detail}".lowercase()
             if ("флаг сброшен" in text || "тревога сброшена" in text || "предупреждение tpms снято" in text) return@forEach
@@ -1181,15 +1295,15 @@ private fun CarSmartLockMainApp(
                 appContext,
                 localFeaturesStore,
                 category,
-                (event.id + event.occurredAtEpochSeconds).hashCode(),
-                event.title,
+                (activeVehicleId.orEmpty() + event.id + event.occurredAtEpochSeconds).hashCode(),
+                "${activeVehicle?.displayName ?: "Автомобиль"} · ${event.title}",
                 event.detail.ifBlank { event.source }
             )
         }
     }
 
-
     fun updateTenetIovSnapshot(state: TenetIovVehicleState) {
+        if (vehicleGarageStore.selectedVehicleId() != activeVehicleId) return
         if (integrationMode == VehicleIntegrationMode.TENET_AND_STARLINE && !tenetVinMatchesStarLine) {
             tenetIovLastHistoryState = null
             tenetIovSnapshot = null
@@ -1247,9 +1361,16 @@ private fun CarSmartLockMainApp(
                 val discovery = withContext(Dispatchers.IO) {
                     TenetIovSdkProviderLoader.discover(appContext)
                 }
+                val restored = discovery.port?.let { port ->
+                    runCatching { withContext(Dispatchers.IO) { port.restoreSession() } }.getOrDefault(false)
+                } ?: false
                 tenetIovDiscovery = discovery
-                tenetIovError = discovery.diagnostic
-                if (discovery.port?.isInitialized != true) tenetIovSnapshot = null
+                tenetIovError = when {
+                    discovery.port == null -> discovery.diagnostic
+                    !restored -> "TENET IOV SDK-адаптер найден, но не восстановил авторизованную сессию. Требуется поддержка restoreSession() в адаптере."
+                    else -> null
+                }
+                if (!restored) tenetIovSnapshot = null
             } catch (failure: Exception) {
                 tenetIovError = "Не удалось проверить IOV SDK: ${failure.javaClass.simpleName}."
             } finally {
@@ -1378,6 +1499,7 @@ private fun CarSmartLockMainApp(
     }
 
     fun processLocalVehicleFeatures(state: StarLineState?) {
+        if (vehicleGarageStore.selectedVehicleId() != activeVehicleId) return
         val activeReminders = localReminders.filterNot { it.archived }
         val earlyReminders = activeReminders.filter { reminder ->
             !reminder.notified && !reminder.earlyNotified &&
@@ -1822,12 +1944,24 @@ private fun CarSmartLockMainApp(
         }
     }
 
-    LaunchedEffect(integrationMode, tenetIovDataConsentGranted, tenetIovDiscovery?.port, tenetGarageVehicle?.vin, tenetSavedVin, starLineDevice?.vin) {
+    LaunchedEffect(activeVehicleId, integrationMode, tenetIovDataConsentGranted, tenetIovDiscovery?.port, tenetGarageVehicle?.vin, tenetSavedVin, starLineDevice?.vin) {
         val port = tenetIovDiscovery?.port
         if (integrationMode == VehicleIntegrationMode.STARLINE || !tenetIovDataConsentGranted) {
             tenetIovLastHistoryState = null
             tenetIovSnapshot = null
             return@LaunchedEffect
+        }
+        if (port != null && port.isInitialized && !tenetExpectedVin.isNullOrBlank() &&
+            tenetAccountAuthenticated && tenetGarageVerified &&
+            port.activeVin?.equals(tenetExpectedVin, ignoreCase = true) != true
+        ) {
+            val activated = withContext(Dispatchers.IO) { tenetConnector.activateVehicle(tenetExpectedVin) }
+            if (!activated) {
+                tenetIovLastHistoryState = null
+                tenetIovSnapshot = null
+                tenetIovError = "Подключённый TENET IOV SDK-адаптер не поддерживает переключение VIN. Автомобиль выбран, но телематика и команды для него заблокированы до реализации activateVehicle(vin) в адаптере."
+                return@LaunchedEffect
+            }
         }
         if (port == null || !tenetConnector.isReady) {
             tenetIovLastHistoryState = null
@@ -1872,41 +2006,50 @@ private fun CarSmartLockMainApp(
     }
 
 
-    LaunchedEffect(tenetAccountApi, integrationMode) {
+    LaunchedEffect(tenetAccountApi, integrationMode, activeVehicleId) {
         try {
             val session = tenetAccountApi.restoreSession()
             tenetAccountAuthenticated = session.authenticated
             tenetAccountUserId = session.userId
             if (session.authenticated) {
-                tenetSavedVin = tenetAccountApi.savedVin().orEmpty()
-                if (tenetSavedVin.isNotBlank() && integrationMode != VehicleIntegrationMode.STARLINE) {
+                val cars = runCatching { tenetAccountApi.loadCars() }.getOrDefault(emptyList())
+                if (cars.isNotEmpty()) updateTenetGarage(cars)
+                val selectedRecord = vehicleGarageStore.findById(activeVehicleId)
+                val vinForSelection = selectedRecord?.tenetVin ?: tenetAccountApi.savedVin().orEmpty()
+                tenetSavedVin = vinForSelection
+                if (vinForSelection.isNotBlank()) {
+                    tenetAccountApi.saveSelectedVin(vinForSelection)
+                }
+                if (vinForSelection.isNotBlank() && integrationMode != VehicleIntegrationMode.STARLINE) {
                     try {
                         val result = tenetAccountApi.retryGarageCheck()
                         tenetGarageVehicle = result.matchedVehicle
+                        tenetGarageVehicles = cars
                         tenetGarageVehicleCount = result.vehicleCount
                         tenetGarageVerified = result.matchedVehicle != null
                         tenetAccountStatusMessage = result.message
                     } catch (garageFailure: Exception) {
                         tenetGarageVehicle = null
-                        tenetGarageVehicleCount = null
+                        tenetGarageVehicleCount = cars.size.takeIf { it > 0 }
                         tenetGarageVerified = false
                         tenetAccountStatusMessage = garageFailure.message
                             ?: "Аккаунт TENET авторизован, но гараж пока не удалось проверить."
                     }
-                } else if (tenetSavedVin.isNotBlank()) {
+                } else if (vinForSelection.isNotBlank()) {
                     tenetGarageVehicle = null
-                    tenetGarageVehicleCount = null
+                    tenetGarageVehicleCount = cars.size.takeIf { it > 0 }
                     tenetGarageVerified = false
-                    tenetAccountStatusMessage = "Аккаунт TENET авторизован. Проверка гаража выполняется только в режимах TENET."
+                    tenetAccountStatusMessage = "Аккаунт TENET авторизован. Проверка выбранного автомобиля выполняется только в режимах TENET."
                 } else {
                     tenetGarageVehicle = null
-                    tenetGarageVehicleCount = null
+                    tenetGarageVehicleCount = cars.size.takeIf { it > 0 }
                     tenetGarageVerified = false
-                    tenetAccountStatusMessage = "Аккаунт TENET авторизован. Для проверки гаража укажи VIN."
+                    tenetAccountStatusMessage = "Аккаунт TENET авторизован. В гараже ${cars.size} автомобилей. Выбери автомобиль с подтверждённым VIN."
                 }
             } else {
                 tenetSavedVin = ""
                 tenetGarageVehicle = null
+                tenetGarageVehicles = emptyList()
                 tenetGarageVehicleCount = null
                 tenetGarageVerified = false
                 tenetAccountStatusMessage = null
@@ -1948,9 +2091,11 @@ private fun CarSmartLockMainApp(
                 tenetAccountAuthenticated = result.authenticated
                 tenetAccountUserId = result.userId
                 tenetSavedVin = vinToCheck.trim().uppercase()
-                tenetGarageVehicle = result.matchedVehicle
-                tenetGarageVehicleCount = result.vehicleCount
-                tenetGarageVerified = result.matchedVehicle != null
+                val cars = tenetAccountApi.loadCars()
+                updateTenetGarage(cars)
+                tenetGarageVehicle = cars.firstOrNull { it.vin.equals(tenetSavedVin, ignoreCase = true) } ?: result.matchedVehicle
+                tenetGarageVehicleCount = cars.size
+                tenetGarageVerified = tenetGarageVehicle != null
                 tenetAccountStatusMessage = result.message
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1967,11 +2112,17 @@ private fun CarSmartLockMainApp(
         tenetAccountStatusMessage = "Проверяем VIN в гараже TENET…"
         scope.launch {
             try {
+                activeVehicle?.tenetVin?.let { vin ->
+                    tenetAccountApi.saveSelectedVin(vin)
+                    tenetSavedVin = vin
+                }
+                val cars = tenetAccountApi.loadCars()
+                updateTenetGarage(cars)
                 val result = tenetAccountApi.retryGarageCheck()
                 tenetAccountAuthenticated = result.authenticated
                 tenetAccountUserId = result.userId
                 tenetGarageVehicle = result.matchedVehicle
-                tenetGarageVehicleCount = result.vehicleCount
+                tenetGarageVehicleCount = cars.size
                 tenetGarageVerified = result.matchedVehicle != null
                 tenetAccountStatusMessage = result.message
             } catch (cancelled: CancellationException) {
@@ -2099,6 +2250,7 @@ private fun CarSmartLockMainApp(
                 }
                 if (starLineDevice?.id == device.id) {
                     historyEvents = historyStore.append(mapped)
+                    notifyFromStateHistoryEvents(mapped)
                     historyCloudError = null
                 }
             } catch (cancelled: CancellationException) {
@@ -2116,8 +2268,8 @@ private fun CarSmartLockMainApp(
         processLocalVehicleFeatures(starLineState)
     }
 
-    LaunchedEffect(localReminders, localGeofences, integrationMode) {
-        VehicleFeatureBackgroundMonitor.schedule(appContext, localReminders, localGeofences, integrationMode)
+    LaunchedEffect(garageVehicles, localReminders, integrationMode) {
+        VehicleFeatureBackgroundMonitor.schedule(appContext, garageVehicles, localReminders)
     }
 
     LaunchedEffect(
@@ -2137,10 +2289,11 @@ private fun CarSmartLockMainApp(
         }
     }
 
-    LaunchedEffect(starLineDevice?.id, starLineSettingsDeviceId, starLineDeviceSettings?.vehicleInfo, localFeaturesStore) {
+    LaunchedEffect(activeVehicleId, starLineDevice?.id, starLineSettingsDeviceId, starLineDeviceSettings?.vehicleInfo, localFeaturesStore) {
         val device = starLineDevice
         val deviceId = device?.id
-        val local = localFeaturesStore.vehicleProfile(deviceId)
+        val profileKey = activeVehicleId ?: deviceId
+        val local = localFeaturesStore.vehicleProfile(profileKey)
         val cloud = starLineDeviceSettings?.takeIf { starLineSettingsDeviceId == deviceId }?.vehicleInfo
         if (deviceId == null) {
             localVehicleProfile = null
@@ -2169,12 +2322,12 @@ private fun CarSmartLockMainApp(
                 (local.registrationPlate.isBlank() && merged.registrationPlate.isNotBlank()) ||
                 (local.vehicleName.isBlank() && merged.vehicleName.isNotBlank())
             ) {
-                runCatching { localFeaturesStore.saveVehicleProfile(deviceId, merged) }
+                runCatching { localFeaturesStore.saveVehicleProfile(profileKey, merged) }
             }
         }
     }
 
-    LaunchedEffect(starLineApi, integrationMode) {
+    LaunchedEffect(starLineApi, integrationMode, activeVehicleId) {
         if (integrationMode == VehicleIntegrationMode.TENET) {
             starLineDevice = null
             starLineState = null
@@ -2222,11 +2375,25 @@ private fun CarSmartLockMainApp(
             val restored = starLineApi.restoreSession()
             if (restored) {
                 val devices = starLineApi.loadDevices()
+                updateStarLineGarage(devices)
+                val activeIdAfterSync = activeVehicleId
                 val savedId = starLineApi.savedDeviceId()
-                val selected = devices.firstOrNull { it.id == savedId } ?: devices.firstOrNull()
+                val garageRecord = activeIdAfterSync?.let(vehicleGarageStore::findById)
+                val preferredId = garageRecord?.starLineDeviceId ?: savedId
+                val selected = devices.firstOrNull { it.id == preferredId }
+                    ?: if (activeIdAfterSync == null) devices.firstOrNull() else null
                 if (selected != null) {
+                    val selectedGarageRecord = vehicleGarageStore.readAll().firstOrNull { it.starLineDeviceId == selected.id }
+                    if (selectedGarageRecord != null && activeIdAfterSync == null) {
+                        vehicleGarageStore.selectVehicle(selectedGarageRecord.id)
+                        activeVehicleId = selectedGarageRecord.id
+                        val savedMode = integrationModeStore.read(selectedGarageRecord.id, selectedGarageRecord.defaultIntegrationMode)
+                        integrationMode = if (selectedGarageRecord.supports(savedMode)) savedMode else selectedGarageRecord.defaultIntegrationMode
+                    }
+                    val requestedIdForLoad = activeVehicleId
                     val previous = starLineState.takeIf { starLineDevice?.id == selected.id }
                     val state = starLineApi.loadState(selected.id, forceFresh = true)
+                    if (activeVehicleId != requestedIdForLoad) return@LaunchedEffect
                     val __stateDiffEvents = StarLineHistoryDiff.between(previous, state, sourceLabel = "CarSmartLock · StarLine")
                         historyEvents = historyStore.append(__stateDiffEvents)
                         notifyFromStateHistoryEvents(__stateDiffEvents)
@@ -2241,6 +2408,10 @@ private fun CarSmartLockMainApp(
                     starLineLastRefreshAtEpochSeconds = Instant.now().epochSecond
                     starLineRefreshMessage = "Состояние получено от StarLine."
                     refreshStarLineControlLibrary(selected.id)
+                } else if (activeIdAfterSync != null) {
+                    starLineDevice = null
+                    starLineState = null
+                    starLineError = "Для выбранного автомобиля устройство StarLine не привязано."
                 }
             } else if (starLineApi.savedLogin().isNullOrBlank() &&
                 !onboardingPrefs.getBoolean("starline_choice_done", false)
@@ -2357,14 +2528,19 @@ private fun CarSmartLockMainApp(
     }
 
     fun refreshStarLine() {
+        val requestedVehicleId = activeVehicleId
         scope.launch {
             starLineRefreshing = true
             starLineError = null
             starLineRefreshMessage = "Проверяем связь и запрашиваем актуальное состояние…"
             try {
                 val devices = starLineApi.loadDevices()
-                val preferredId = starLineDevice?.id ?: starLineApi.savedDeviceId()
-                val selected = devices.firstOrNull { it.id == preferredId } ?: devices.firstOrNull()
+                if (activeVehicleId != requestedVehicleId) return@launch
+                updateStarLineGarage(devices)
+                val preferredId = garageVehicles.firstOrNull { it.id == activeVehicleId }?.starLineDeviceId
+                    ?: starLineDevice?.id
+                    ?: starLineApi.savedDeviceId()
+                val selected = devices.firstOrNull { it.id == preferredId }
                 if (selected == null) {
                     starLineDevice = null
                     starLineState = null
@@ -2378,6 +2554,7 @@ private fun CarSmartLockMainApp(
                 } else {
                     val previous = starLineState.takeIf { starLineDevice?.id == selected.id }
                     val state = starLineApi.loadState(selected.id, forceFresh = true)
+                    if (activeVehicleId != requestedVehicleId) return@launch
                     val __stateDiffEvents = StarLineHistoryDiff.between(previous, state, sourceLabel = "CarSmartLock · StarLine")
                         historyEvents = historyStore.append(__stateDiffEvents)
                         notifyFromStateHistoryEvents(__stateDiffEvents)
@@ -2405,8 +2582,10 @@ private fun CarSmartLockMainApp(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                starLineError = failure.message ?: "Не удалось обновить StarLine."
-                starLineRefreshMessage = null
+                if (activeVehicleId == requestedVehicleId) {
+                    starLineError = failure.message ?: "Не удалось обновить StarLine."
+                    starLineRefreshMessage = null
+                }
             } finally {
                 starLineRefreshing = false
             }
@@ -2418,7 +2597,7 @@ private fun CarSmartLockMainApp(
         scope.launch {
             try {
                 val cloud = starLineApi.loadVehicleInfo(deviceId)
-                val local = localFeaturesStore.vehicleProfile(deviceId)
+                val local = localFeaturesStore.vehicleProfile(activeVehicleId ?: deviceId)
                 val device = starLineDevice?.takeIf { it.id == deviceId }
                 val merged = LocalVehicleProfile(
                     vehicleName = local?.vehicleName?.takeIf { it.isNotBlank() } ?: cloud?.name?.takeIf { it.isNotBlank() } ?: device?.name.orEmpty(),
@@ -2433,7 +2612,7 @@ private fun CarSmartLockMainApp(
                     driveLayout = local?.driveLayout ?: "FWD",
                 bodyType = local?.bodyType.orEmpty()
                 )
-                val saved = localFeaturesStore.saveVehicleProfile(deviceId, merged)
+                val saved = localFeaturesStore.saveVehicleProfile(activeVehicleId ?: deviceId, merged)
                 if (starLineDevice?.id == deviceId) localVehicleProfile = saved
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -2454,7 +2633,7 @@ private fun CarSmartLockMainApp(
                 starLineSettingsDeviceId = deviceId
                 runCatching {
                     val cloud = settings.vehicleInfo
-                    val local = localFeaturesStore.vehicleProfile(deviceId)
+                    val local = localFeaturesStore.vehicleProfile(activeVehicleId ?: deviceId)
                     val device = starLineDevice?.takeIf { it.id == deviceId }
                     val merged = LocalVehicleProfile(
                         vehicleName = local?.vehicleName?.takeIf { it.isNotBlank() } ?: cloud?.name?.takeIf { it.isNotBlank() } ?: device?.name.orEmpty(),
@@ -2470,7 +2649,7 @@ private fun CarSmartLockMainApp(
                 bodyType = local?.bodyType.orEmpty()
                     )
                     localVehicleProfile = merged
-                    localFeaturesStore.saveVehicleProfile(deviceId, merged)
+                    localFeaturesStore.saveVehicleProfile(activeVehicleId ?: deviceId, merged)
                 }
 
                 try {
@@ -3039,6 +3218,9 @@ private fun CarSmartLockMainApp(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             AppTopBar(
+                vehicles = garageVehicles,
+                activeVehicle = activeVehicle,
+                onVehicleSelected = ::selectGarageVehicle,
                 onNotifications = {
                     selectedTab = RootTab.PROFILE
                     profileToolParentRoute = null
@@ -3331,13 +3513,18 @@ private fun CarSmartLockMainApp(
                         onTenetPaintChange = changeTenetPaint,
                         onSave = { profile ->
                             val deviceId = starLineDevice?.id
-                            if (!deviceId.isNullOrBlank() && !vehicleProfileSaving) {
+                            val profileKey = activeVehicleId ?: deviceId
+                            if (!profileKey.isNullOrBlank() && !vehicleProfileSaving) {
                                 scope.launch {
                                     vehicleProfileSaving = true
                                     vehicleProfileSaveMessage = null
                                     try {
-
-                                        localVehicleProfile = localFeaturesStore.saveVehicleProfile(deviceId, profile)
+                                        localVehicleProfile = localFeaturesStore.saveVehicleProfile(profileKey, profile)
+                                        if (deviceId == null) {
+                                            vehicleProfileSaveMessage = "Профиль сохранён локально для выбранного автомобиля."
+                                            profileToolRoute = null
+                                            return@launch
+                                        }
                                         val current = starLineApi.loadVehicleInfo(deviceId)
                                         val saved = starLineApi.saveVehicleInfo(
                                             deviceId,
@@ -3560,6 +3747,14 @@ private fun CarSmartLockMainApp(
             api = starLineApi,
             onDismiss = { starLineSetupVisible = false },
             onConnected = { device, state ->
+                updateStarLineGarage(listOf(device))
+                val connectedVehicle = vehicleGarageStore.readAll().firstOrNull { it.starLineDeviceId == device.id }
+                if (connectedVehicle != null) {
+                    vehicleGarageStore.selectVehicle(connectedVehicle.id)
+                    activeVehicleId = connectedVehicle.id
+                    val savedMode = integrationModeStore.read(connectedVehicle.id, connectedVehicle.defaultIntegrationMode)
+                    integrationMode = if (connectedVehicle.supports(savedMode)) savedMode else connectedVehicle.defaultIntegrationMode
+                }
                 val previous = starLineState.takeIf { starLineDevice?.id == device.id }
                 val transitions = StarLineHistoryDiff.between(previous, state, sourceLabel = "CarSmartLock · StarLine")
                 val events = if (starLineDevice?.id != device.id) {
@@ -3727,7 +3922,14 @@ private fun CarSmartLockMainApp(
 }
 
 @Composable
-private fun AppTopBar(onNotifications: () -> Unit, onSettings: () -> Unit) {
+private fun AppTopBar(
+    vehicles: List<VehicleGarageItem>,
+    activeVehicle: VehicleGarageItem?,
+    onVehicleSelected: (VehicleGarageItem) -> Unit,
+    onNotifications: () -> Unit,
+    onSettings: () -> Unit
+) {
+    var vehicleMenuExpanded by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3742,9 +3944,40 @@ private fun AppTopBar(onNotifications: () -> Unit, onSettings: () -> Unit) {
             modifier = Modifier.size(42.dp).clip(RoundedCornerShape(12.dp))
         )
         Spacer(Modifier.width(10.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-            Text("CarSmartLock", fontWeight = FontWeight.Black, fontSize = 15.sp, letterSpacing = 1.8.sp)
-            Text("CONNECTED MOBILITY", fontSize = 8.sp, letterSpacing = 1.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Box {
+            TextButton(
+                onClick = { if (activeVehicle != null) vehicleMenuExpanded = true },
+                enabled = activeVehicle != null,
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
+            ) {
+                Column(Modifier.widthIn(max = 145.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text("CarSmartLock", fontWeight = FontWeight.Black, fontSize = 14.sp, letterSpacing = 0.8.sp, maxLines = 1)
+                    Text(
+                        activeVehicle?.let { "${it.displayName} · ${it.providerLabel}" } ?: "CONNECTED MOBILITY",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontSize = 9.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            DropdownMenu(expanded = vehicleMenuExpanded, onDismissRequest = { vehicleMenuExpanded = false }) {
+                vehicles.forEach { vehicle ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(vehicle.displayName, fontWeight = if (vehicle.id == activeVehicle?.id) FontWeight.Bold else FontWeight.Medium)
+                                Text(vehicle.providerLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        },
+                        onClick = {
+                            vehicleMenuExpanded = false
+                            if (vehicle.id != activeVehicle?.id) onVehicleSelected(vehicle)
+                        },
+                        leadingIcon = if (vehicle.id == activeVehicle?.id) ({ Icon(Icons.Outlined.CheckCircle, contentDescription = null) }) else null
+                    )
+                }
+            }
         }
         Spacer(Modifier.weight(1f))
         IconButton(onClick = onNotifications) {

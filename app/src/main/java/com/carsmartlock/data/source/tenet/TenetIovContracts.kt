@@ -490,6 +490,12 @@ interface TenetIovSdkPort {
     val isInitialized: Boolean
 
     val activeVin: String? get() = null
+
+    suspend fun activateVehicle(vin: String): Boolean =
+        activeVin?.equals(vin.trim(), ignoreCase = true) == true
+
+    suspend fun restoreSession(): Boolean = isInitialized
+
     suspend fun initialize(session: TenetIovSessionMaterial): String
     suspend fun getVehicleState(): TenetIovVehicleState
     fun listenToStateUpdates(listener: (TenetIovVehicleState) -> Unit): AutoCloseable
